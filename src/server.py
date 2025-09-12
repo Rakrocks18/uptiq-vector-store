@@ -14,6 +14,7 @@ from datetime import datetime
 from urllib.parse import urlparse
 from langchain_huggingface import HuggingFaceEmbeddings
 from sklearn.metrics.pairwise import cosine_similarity
+from cerebras.cloud.sdk import Cerebras
 
 from src.vector_stores.redis_cache import RedisCache
 from src.vector_stores.pinecone_store import PineconeStore
@@ -58,6 +59,8 @@ _chunker = DocumentChunker(
     sentence_split_regex=os.getenv("SENTENCE_SPLIT_REGEX", r'(?=\n[0-9]+\.\s+)')
 )
 
+client = Cerebras(api_key=os.getenv("CEREBRAS_API_KEY"))
+
 logger = logging.getLogger("VectorStoreServer")
 
 # Configure component loggers
@@ -69,20 +72,19 @@ logging.getLogger("DocumentChunker").setLevel(logging.INFO)
 async def get_summary_from_cerebras(document_content: str) -> str:
     """Get summary from Cerebras model"""
     try:
-        api_url = "https://api.cerebras.net/v1/completion"
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {os.getenv('CEREBRAS_API_KEY')}"
-        }
-        data = {
-            "model": "Cerebras-GPT-13B",
-            "prompt": f"Summarize the following document:\n\n{document_content}",
-            "max_tokens": 200
-        }
-        response = requests.post(api_url, headers=headers, json=data)
-        response.raise_for_status()
-        summary = response.json()["choices"][0]["text"]
-        return summary.strip()
+        system_prompt = "Summarize the following clause. Keep to about 100 words. Use simple language."
+        response = client.chat.completions.create(
+            model="qwen-3-32b",
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": document_content}
+            ],
+            max_tokens=150,
+            temperature=0.2,
+            stream=False,
+        )
+        summary = response.choices[0].message.content.strip()
+        return summary
     except Exception as e:
         logger.error(f"Failed to get summary from Cerebras: {e}")
         return "Summary not available"
@@ -139,7 +141,8 @@ async def process_document(file_path: str, user_id: str) -> Dict[str, Any]:
             "chunks_count": len(chunks),
             "full_content": full_content,
             "cache_key": cache_key,
-            "chunk_statistics": chunk_stats
+            "chunk_statistics": chunk_stats,
+            "chunks": chunks
         }
 
     except Exception as e:
@@ -203,8 +206,10 @@ async def upload_file(
         logger.info(f"Processing document {local_file_path}")
         processing_result = await process_document(str(local_file_path), user_id)
 
-        # Get summary from Cerebras
-        summary = await get_summary_from_cerebras(processing_result["full_content"])
+        # Get summary from Cerebras for all chunks separately
+        summary = []
+        for chunk in processing_result["chunks"]:
+            summary.append(await get_summary_from_cerebras(chunk))
 
         # Clean up local file
         try:
