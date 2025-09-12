@@ -10,14 +10,12 @@ RUN apt-get update && apt-get install -y \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Install uv for faster Python package management
-RUN pip install uv
 
 # Copy dependency files
-COPY pyproject.toml uv.lock ./
+COPY pyproject.toml requirements.txt ./
 
-# Install Python dependencies using uv
-RUN uv sync --frozen
+# Install Python dependencies using pip
+RUN pip install -r requirements.txt
 
 # Copy source code
 COPY src/ ./src/
