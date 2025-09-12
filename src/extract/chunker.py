@@ -1,6 +1,6 @@
 import logging
-from typing import List, Optional
-from langchain_experimental.text_splitters import SemanticChunker
+from typing import List, Optional, Literal
+from langchain_experimental.text_splitter import SemanticChunker
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_core.documents import Document
 import nltk
@@ -15,8 +15,8 @@ class DocumentChunker:
 
     def __init__(
         self,
-        embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2",
-        breakpoint_threshold_type: str = "percentile",
+        embedding_model: str,
+        breakpoint_threshold_type: Literal['percentile']| Literal['standard_deviation'] | Literal['interquartile'] = 'percentile',
         breakpoint_threshold_amount: Optional[float] = None,
         max_chunk_size: int = 2000,
         min_chunk_size: int = 100,
@@ -33,10 +33,11 @@ class DocumentChunker:
             min_chunk_size: Minimum size of each chunk in characters
             sentence_split_regex: Regex pattern for sentence splitting
         """
-        self.embedding_model = embedding_model
         self.max_chunk_size = max_chunk_size
         self.min_chunk_size = min_chunk_size
         self.sentence_split_regex = sentence_split_regex
+        self.embedding_model = embedding_model
+        self.embeddings = HuggingFaceEmbeddings(model_name=embedding_model)
 
         # Download NLTK data if not already present
         try:
@@ -45,21 +46,10 @@ class DocumentChunker:
             logger.info("Downloading NLTK punkt tokenizer...")
             nltk.download('punkt', quiet=True)
 
-        # Initialize embeddings
-        try:
-            self.embeddings = HuggingFaceEmbeddings(
-                model_name=embedding_model,
-                model_kwargs={'device': 'cpu'},
-                encode_kwargs={'normalize_embeddings': True}
-            )
-            logger.info(f"Initialized embeddings with model: {embedding_model}")
-        except Exception as e:
-            logger.error(f"Failed to initialize embeddings: {e}")
-            raise
 
         # Set default threshold based on type
         if breakpoint_threshold_amount is None:
-            if breakpoint_threshold_type == "percentile":
+            if breakpoint_threshold_type == 'percentile':
                 breakpoint_threshold_amount = 95
             elif breakpoint_threshold_type == "standard_deviation":
                 breakpoint_threshold_amount = 3

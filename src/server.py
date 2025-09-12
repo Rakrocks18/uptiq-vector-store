@@ -2,7 +2,9 @@ import os
 import json
 import logging
 import asyncio
+from typing_extensions import Literal
 import requests
+import numpy as np
 from fastapi import FastAPI, Request, UploadFile, File, Form, HTTPException
 from typing import Dict, Any, Optional, List
 import dotenv
@@ -10,6 +12,8 @@ import shutil
 from pathlib import Path
 from datetime import datetime
 from urllib.parse import urlparse
+from langchain_huggingface import HuggingFaceEmbeddings
+from sklearn.metrics.pairwise import cosine_similarity
 
 from src.vector_stores.redis_cache import RedisCache
 from src.vector_stores.pinecone_store import PineconeStore
@@ -47,11 +51,11 @@ _pinecone_store = PineconeStore(
 # Document chunker with semantic chunking
 _chunker = DocumentChunker(
     embedding_model=os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"),
-    breakpoint_threshold_type=os.getenv("BREAKPOINT_THRESHOLD_TYPE", "percentile"),
+    breakpoint_threshold_type=Literal[os.getenv("BREAKPOINT_THRESHOLD_TYPE", "percentile")],
     breakpoint_threshold_amount=float(os.getenv("BREAKPOINT_THRESHOLD_AMOUNT", "95")),
     max_chunk_size=int(os.getenv("MAX_CHUNK_SIZE", "2000")),
     min_chunk_size=int(os.getenv("MIN_CHUNK_SIZE", "100")),
-    sentence_split_regex=os.getenv("SENTENCE_SPLIT_REGEX", r'[.!?]+[\s\n]+')
+    sentence_split_regex=os.getenv("SENTENCE_SPLIT_REGEX", r'(?=\n[0-9]+\.\s+)')
 )
 
 logger = logging.getLogger("VectorStoreServer")
@@ -60,6 +64,28 @@ logger = logging.getLogger("VectorStoreServer")
 logging.getLogger("PineconeStore").setLevel(logging.INFO)
 logging.getLogger("FileExtractor").setLevel(logging.INFO)
 logging.getLogger("DocumentChunker").setLevel(logging.INFO)
+
+
+async def get_summary_from_cerebras(document_content: str) -> str:
+    """Get summary from Cerebras model"""
+    try:
+        api_url = "https://api.cerebras.net/v1/completion"
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {os.getenv('CEREBRAS_API_KEY')}"
+        }
+        data = {
+            "model": "Cerebras-GPT-13B",
+            "prompt": f"Summarize the following document:\n\n{document_content}",
+            "max_tokens": 200
+        }
+        response = requests.post(api_url, headers=headers, json=data)
+        response.raise_for_status()
+        summary = response.json()["choices"][0]["text"]
+        return summary.strip()
+    except Exception as e:
+        logger.error(f"Failed to get summary from Cerebras: {e}")
+        return "Summary not available"
 
 
 async def download_document(url: str, local_path: str) -> bool:
@@ -122,42 +148,63 @@ async def process_document(file_path: str, user_id: str) -> Dict[str, Any]:
 
 
 @app.post("/upload")
-async def upload_file(request: Request):
-    body: Dict[str, Any] = await request.json()
-    doc_url = body.get("doc_url")
-    user_id = body.get("userId")
+async def upload_file(
+    user_id: str = Form(...),
+    doc_file: Optional[UploadFile] = File(None),
+    doc_url: Optional[str] = Form(None),
+):
+    if not doc_file and not doc_url:
+        raise HTTPException(status_code=400, detail="Either doc_file or doc_url must be provided")
 
-    if not doc_url or not user_id:
-        raise HTTPException(status_code=400, detail="doc_url and userId are required")
+    if doc_file and doc_url:
+        raise HTTPException(status_code=400, detail="Provide either doc_file or doc_url, not both")
 
     try:
-        # Parse URL to get filename
-        parsed_url = urlparse(doc_url)
-        original_filename = os.path.basename(parsed_url.path) or "document"
-
-        # Generate unique filename
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename_parts = original_filename.rsplit('.', 1)
-        if len(filename_parts) == 2:
-            document_filename = f"{filename_parts[0]}_{timestamp}.{filename_parts[1]}"
+        if doc_file:
+            original_filename = doc_file.filename or "document"
+            # save file locally
+            downloads_dir = Path("downloads")
+            downloads_dir.mkdir(exist_ok=True)
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename_parts = original_filename.rsplit('.', 1)
+            if len(filename_parts) == 2:
+                document_filename = f"{filename_parts[0]}_{timestamp}.{filename_parts[1]}"
+            else:
+                document_filename = f"{original_filename}_{timestamp}.pdf"
+            local_file_path = downloads_dir / document_filename
+            with open(local_file_path, "wb") as f:
+                shutil.copyfileobj(doc_file.file, f)
         else:
-            document_filename = f"{original_filename}_{timestamp}.pdf"
+            # Parse URL to get filename
+            parsed_url = urlparse(doc_url)
+            original_filename = os.path.basename(parsed_url.path) or "document"
 
-        # Create downloads directory if it doesn't exist
-        downloads_dir = Path("downloads")
-        downloads_dir.mkdir(exist_ok=True)
-        local_file_path = downloads_dir / document_filename
+            # Generate unique filename
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename_parts = original_filename.rsplit('.', 1)
+            if len(filename_parts) == 2:
+                document_filename = f"{filename_parts[0]}_{timestamp}.{filename_parts[1]}"
+            else:
+                document_filename = f"{original_filename}_{timestamp}.pdf"
 
-        # Download document
-        logger.info(f"Downloading document from {doc_url}")
-        download_success = await download_document(doc_url, str(local_file_path))
+            # Create downloads directory if it doesn't exist
+            downloads_dir = Path("downloads")
+            downloads_dir.mkdir(exist_ok=True)
+            local_file_path = downloads_dir / document_filename
 
-        if not download_success:
-            raise HTTPException(status_code=400, detail="Failed to download document")
+            # Download document
+            logger.info(f"Downloading document from {doc_url}")
+            download_success = await download_document(doc_url, str(local_file_path))
+
+            if not download_success:
+                raise HTTPException(status_code=400, detail="Failed to download document")
 
         # Process document (extract, vectorize, cache)
         logger.info(f"Processing document {local_file_path}")
         processing_result = await process_document(str(local_file_path), user_id)
+
+        # Get summary from Cerebras
+        summary = await get_summary_from_cerebras(processing_result["full_content"])
 
         # Clean up local file
         try:
@@ -168,10 +215,11 @@ async def upload_file(request: Request):
 
         return {
             "success": True,
-            "message": "Document processed successfully",
+            "full_content": processing_result["full_content"],
             "session_id": processing_result["session_id"],
             "chunks_count": processing_result["chunks_count"],
-            "cache_key": processing_result["cache_key"]
+            "cache_key": processing_result["cache_key"],
+            "summary": summary,
         }
 
     except HTTPException:
@@ -181,9 +229,14 @@ async def upload_file(request: Request):
         raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
 
 
-@app.get("/retrieve")
-async def retrieve_documents(user_id: str, query: str, session_id: Optional[str] = None):
+@app.post("/retrieve")
+async def retrieve_documents(request: Request):
     """Retrieve relevant document chunks for a query"""
+    body = await request.json()
+    user_id = body.get("user_id")
+    query = body.get("query")
+    session_id = body.get("session_id")
+    top_k = body.get("top_k", 5)
     try:
         if not user_id or not query:
             raise HTTPException(status_code=400, detail="user_id and query are required")
@@ -194,17 +247,25 @@ async def retrieve_documents(user_id: str, query: str, session_id: Optional[str]
             cached_chunks = await _redis_cache.get(cache_key)
             if cached_chunks:
                 logger.info(f"Retrieved {len(cached_chunks)} chunks from cache")
-                # For cached results, return all chunks (simple implementation)
-                # In production, you might want to do similarity search on cached chunks too
+                # Embed the query and cached chunks
+                embeddings = HuggingFaceEmbeddings(model_name=os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"))
+                query_embedding = embeddings.embed_query(query)
+                chunk_embeddings = embeddings.embed_documents(cached_chunks)
+
+                # Perform similarity search
+                similarities = cosine_similarity([query_embedding], chunk_embeddings)[0]
+                top_k_indices = np.argsort(similarities)[-top_k:][::-1]
+                results = [cached_chunks[i] for i in top_k_indices]
+
                 return {
                     "success": True,
                     "source": "cache",
-                    "results": cached_chunks[:5]  # Return top 5 chunks
+                    "results": results
                 }
 
         # Fallback to Pinecone search
         namespace_session = session_id or f"{user_id}_default"
-        results = await _pinecone_store.retrieve(namespace_session, query, top_k=5)
+        results = await _pinecone_store.retrieve(namespace_session, query, top_k=top_k)
 
         return {
             "success": True,
@@ -230,7 +291,7 @@ async def health_check():
 
     # Test Pinecone connection (basic check)
     try:
-        # Simple check - this will be expanded based on your Pinecone setup
+        await _pinecone_store.pc.list_indexes()
         pinecone_status = "healthy"  # Basic status for now
     except Exception as e:
         logger.error(f"Pinecone health check failed: {e}")
@@ -253,14 +314,14 @@ async def health_check():
 
 
 @app.get("/")
-async def root():
+def root():
     """Root endpoint with API information"""
     return {
         "message": "Insurance Chat Vector Store API",
         "version": "1.0.0",
         "endpoints": {
             "upload": "/upload - POST - Upload and process document",
-            "retrieve": "/retrieve - GET - Query documents",
+            "retrieve": "/retrieve - POST - Query documents",
             "health": "/health - GET - Health check"
         }
     }
