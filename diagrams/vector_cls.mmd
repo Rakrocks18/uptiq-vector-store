@@ -1,0 +1,38 @@
+---
+config:
+  class:
+    hideEmptyMembersBox: true
+  layout: elk
+  theme: default
+---
+classDiagram
+direction TB
+    class CacheBase {
+	    + get(key: String)
+	    + set(key: String, docs: List[str], ttl: int = 900)
+    }
+    class RedisCache {
+	    + r: Redis
+	    - __init__(redis_url: String)
+	    + get(key: String)
+	    + set(key: String, docs: List[str], ttl: int = 900)
+    }
+    class VectorStore {
+	    + add_documents(docs: List[Document])
+	    + retrieve(query: str, top_k: int = 5)
+    }
+    class PineconeStore {
+	    + index_name: String
+	    + namespace: String
+	    + pc: PineconeClient
+	    + embeddings: HuggingFaceEmbeddings
+	    - store: PineconeVectorStore
+	    - __init__(index_name: String, namespace: String, embedding_model: String)
+	    + add_documents(docs: List[Documents])
+	    + retrieve(query: str, top_k: int = 5)
+    }
+	<<interface>> CacheBase
+	<<interface>> VectorStore
+    CacheBase <|-- RedisCache
+    VectorStore <|-- PineconeStore
+

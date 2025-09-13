@@ -1,0 +1,48 @@
+sequenceDiagram
+        participant API
+        participant DocExtract
+        participant PineconeClient
+        participant RedisCache
+
+        rect rgb(200,200,200)
+        Note right of API: /api/upload/
+        API ->> DocExtract: Files Upload
+        DocExtract -->> DocExtract: Content Extraction
+        DocExtract ->> PineconeClient: Extracted text
+
+        
+        create participant PineconeDB
+        PineconeClient ->> PineconeDB:  Content Forwarded 
+        
+
+        PineconeDB ->> RedisCache: Vectorized Data 
+
+        end
+
+        rect rgb(225, 225, 225)
+        Note right of API: /api/query/
+        API ->> RedisCache: Semantic Search for Query
+        alt if_hit
+            rect rgb(200,190,190)
+            Note left of RedisCache: Cache Hit
+            RedisCache ->> API: Related Data
+            end
+        else if_miss
+            rect rgb(180, 200, 200)
+            RedisCache ->> API: Empty Array
+            API ->> PineconeClient: Query
+            PineconeClient ->> PineconeDB: Query Semantic Search
+            PineconeDB ->> PineconeClient: Related Data
+            par Client to API
+                PineconeClient ->> API: Retrieved docs
+            and Client to Redis
+                PineconeClient ->> RedisCache: Docs stored
+            end
+            end
+        end
+        create participant LLMClient
+        API ->> LLMClient: Query + Retrieved Data
+
+        %% destroy participant LLMClient
+        LLMClient ->> API: Answer
+        end

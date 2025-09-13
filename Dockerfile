@@ -19,7 +19,6 @@ RUN pip install -r requirements.txt
 
 # Copy source code
 COPY src/ ./src/
-COPY main.py ./
 
 # Create downloads directory for temporary file storage
 RUN mkdir -p downloads
